@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HandOS</title>
+<style>
+:root{--bg:#0c1820;--ink:#f1ede2;--hot:#ffb703;--cool:#2ec4b6;--bad:#ef476f}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font-family:"Trebuchet MS",system-ui,sans-serif;overflow:hidden;touch-action:none}
+canvas{position:absolute;inset:0;width:100%;height:100%}
+video{display:none}
+#boot{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:#0c1820ee;text-align:center;padding:24px}
+#boot h1{font-size:clamp(42px,10vw,96px);margin:0;letter-spacing:-.03em}
+#boot p{max-width:40ch;margin:0;line-height:1.5;color:#d4cfbf}
+#msg{min-height:1.4em;color:var(--bad)}
+button{font:inherit;font-weight:700;font-size:19px;padding:13px 30px;border:0;border-radius:999px;background:var(--hot);color:#1b1300;cursor:pointer}
+button.alt{background:transparent;color:var(--ink);border:2px solid #f1ede277}
+button:focus-visible{outline:3px solid var(--cool);outline-offset:3px}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<video id="cam" playsinline muted></video>
+<canvas id="out"></canvas>
+<div id="boot">
+  <h1>HandOS</h1>
+  <p>Control a floating screen with your hand. Point with your index finger. Pinch thumb and index together to click, or hold your finger on a button for a second.</p>
+  <p id="msg"></p>
+  <button id="go">Start with camera</button>
+  <button id="mouse" class="alt">Use mouse or touch instead</button>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const cam = document.getElementById('cam'), out = document.getElementById('out'), octx = out.getContext('2d');
+const buf = document.createElement('canvas'), g = buf.getContext('2d');
+const boot = document.getElementById('boot'), msg = document.getElementById('msg');
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const COLORS = ['#ffb703','#2ec4b6','#ff6b9a','#8ecae6'];
+let W = 0, H = 0, BW = 0, BH = 0, S = 1, vr = false, useCam = false, running = false, last = 0;
+let hands = [], app = 'home', todo = [], dwell = {};
+const cur = [0, 1].map(() => ({ x: 0, y: 0, p: false, pp: false, on: false, hand: false, tr: [] }));
+const mouse = { x: 0, y: 0, down: false, on: false };
+
+function resize(){ W = out.width = innerWidth; H = out.height = innerHeight; strokes = []; }
+let strokes = [];
+addEventListener('resize', resize); resize();
+
+// Mouse and touch act as one cursor so the OS works without a camera.
+function mp(e){ mouse.on = true; mouse.x = e.clientX; mouse.y = e.clientY; }
+addEventListener('pointermove', mp);
+addEventListener('pointerdown', e => { mp(e); mouse.down = true; });
+addEventListener('pointerup', () => { mouse.down = false; });
+
+function cover(p){
+  const vw = cam.videoWidth || 640, vh = cam.videoHeight || 480, k = Math.max(BW / vw, BH / vh), dw = vw * k, dh = vh * k;
+  return { x: BW - (p.x * dw - (dw - BW) / 2), y: p.y * dh - (dh - BH) / 2 };
+}
+
+async function start(camera){
+  boot.classList.add('hidden'); running = true; useCam = false;
+  if (camera){
+    msg.textContent = '';
+    try {
+      if (typeof Hands === 'undefined') throw new Error('tracker');
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: 'user' }, audio: false });
+      cam.srcObject = stream; await cam.play();
+      const h = new Hands({ locateFile: f => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/' + f });
+      h.setOptions({ maxNumHands: 2, modelComplexity: 0, minDetectionConfidence: .6, minTrackingConfidence: .5 });
+      h.onResults(r => { hands = r.multiHandLandmarks || []; });
+      useCam = true;
+      (async function loop(){ if (cam.readyState >= 2) await h.send({ image: cam }); requestAnimationFrame(loop); })();
+    } catch (e) {
+      boot.classList.remove('hidden');
+      msg.textContent = e.message === 'tracker' ? 'The hand tracker could not load. Check your internet.' : 'Camera is blocked. Allow it in the address bar, or use mouse or touch.';
+      running = false; return;
+    }
+  }
+  requestAnimationFrame(tick);
+}
+document.getElementById('go').onclick = () => start(true);
+document.getElementById('mouse').onclick = () => start(false);
+
+function updateCursors(dt){
+  cur.forEach((c, i) => {
+    c.pp = c.p; const lm = useCam && hands[i];
+    if (lm){
+      const t = cover(lm[8]), size = Math.hypot(lm[0].x - lm[9].x, lm[0].y - lm[9].y) || .1;
+      const pinch = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) < size * .35;
+      if (!c.on){ c.x = t.x; c.y = t.y; }
+      c.x += (t.x - c.x) * .55; c.y += (t.y - c.y) * .55; c.p = pinch; c.on = true; c.hand = true; c.lm = lm;
+    } else if (i === 0 && mouse.on){
+      const half = vr ? W / 2 : W, mx = vr ? mouse.x % half : mouse.x;
+      c.x = mx / half * BW; c.y = mouse.y / H * BH; c.p = mouse.down; c.on = true; c.hand = false; c.lm = null;
+    } else { c.on = false; c.p = false; c.lm = null; }
+    if (c.on){ c.tr.push({ x: c.x, y: c.y, t: performance.now() }); }
+    const now = performance.now(); while (c.tr.length && now - c.tr[0].t > 200) c.tr.shift();
+    if (!c.on) c.tr = [];
+  });
+}
+
+// Immediate-mode button: pinch-click, mouse click, or hold a fingertip on it for one second.
+function button(id, x, y, w, h, label, fn, o = {}){
+  let hov = false, fire = false;
+  for (const c of cur){
+    if (!c.on || c.x < x || c.x > x + w || c.y < y || c.y > y + h) continue;
+    hov = true; if (c.p && !c.pp) fire = true;
+    if (c.hand){ dwell[id] = (dwell[id] || 0) + dtG; if (dwell[id] > 1){ fire = true; dwell[id] = 0; } }
+  }
+  if (!hov) dwell[id] = 0;
+  g.fillStyle = hov ? '#2ec4b655' : '#f1ede61a'; g.strokeStyle = hov ? '#2ec4b6' : '#f1ede655'; g.lineWidth = 2 * S;
+  rr(x, y, w, h, 18 * S); g.fill(); g.stroke();
+  if (dwell[id] > 0){ g.fillStyle = '#ffb70055'; rr(x, y, w * Math.min(dwell[id], 1), h, 18 * S); g.fill(); }
+  g.fillStyle = o.color || '#f1ede2'; g.font = `700 ${(o.size || 22) * S}px "Trebuchet MS",sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillText(label, x + w / 2, y + h / 2 + 1);
+  if (fire) todo.push(fn);
+  return hov;
+}
+function rr(x, y, w, h, r){ g.beginPath(); g.roundRect(x, y, w, h, r); }
+function go(a){ app = a; dwell = {}; if (a === 'slash') slashReset(); if (a === 'pong') pongReset(); }
+
+// ---------- Home ----------
+function home(){
+  const d = new Date();
+  g.fillStyle = '#f1ede2'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.font = `700 ${72 * S}px "Trebuchet MS",sans-serif`; g.fillText(d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), BW / 2, BH * .2);
+  g.font = `${22 * S}px "Trebuchet MS",sans-serif`; g.fillStyle = '#d4cfbf';
+  g.fillText(d.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' }), BW / 2, BH * .2 + 56 * S);
+  const items = [['slash', '✂', 'Slash'], ['draw', '✎', 'Air Draw'], ['pong', '◉', 'Pong']];
+  const w = 150 * S, gap = 30 * S, x0 = BW / 2 - (items.length * w + (items.length - 1) * gap) / 2, y = BH * .45;
+  items.forEach(([id, ic, name], i) => {
+    const x = x0 + i * (w + gap);
+    button(id, x, y, w, w, ic, () => go(id), { size: 64, color: COLORS[i] });
+    g.fillStyle = '#f1ede2'; g.font = `700 ${20 * S}px "Trebuchet MS",sans-serif`; g.textAlign = 'center'; g.fillText(name, x + w / 2, y + w + 26 * S);
+  });
+  button('vr', BW / 2 - 110 * S, BH - 90 * S, 220 * S, 52 * S, vr ? 'VR mode: on' : 'VR mode: off', () => { vr = !vr; strokes = []; }, { size: 20 });
+}
+
+// ---------- Slash ----------
+let orbs = [], sparks = [], sScore = 0, sLives = 3, sOver = false, spawnT = 0;
+function slashReset(){ orbs = []; sparks = []; sScore = 0; sLives = 3; sOver = false; spawnT = 0; }
+function hitSeg(a, b, o){
+  const dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy; if (l2 < 16) return false;
+  const u = Math.max(0, Math.min(1, ((o.x - a.x) * dx + (o.y - a.y) * dy) / l2));
+  const px = a.x + u * dx - o.x, py = a.y + u * dy - o.y; return px * px + py * py < (o.r + 6) ** 2;
+}
+function slash(dt){
+  if (!sOver){
+    spawnT -= dt;
+    if (spawnT <= 0){
+      const bomb = Math.random() < Math.min(.12 + sScore / 400, .28), r = (34 + Math.random() * 14) * S, x = r + Math.random() * (BW - 2 * r);
+      orbs.push({ x, y: BH + r, vx: (BW / 2 - x) * .35 + (Math.random() - .5) * 80 * S, vy: -BH * (1.35 + Math.random() * .25), r, bomb, c: COLORS[Math.random() * 4 | 0] });
+      spawnT = Math.max(.45, 1.1 - sScore / 300) * (.7 + Math.random() * .6);
+    }
+    for (const o of orbs){
+      o.vy += BH * 1.4 * dt; o.x += o.vx * dt; o.y += o.vy * dt;
+      for (const c of cur){
+        if (o.dead || c.tr.length < 2) continue;
+        if (hitSeg(c.tr[c.tr.length - 2], c.tr[c.tr.length - 1], o)){
+          o.dead = true;
+          for (let i = 0; i < 16; i++){ const a = Math.random() * 6.28, s = (100 + Math.random() * 280) * S; sparks.push({ x: o.x, y: o.y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 1, c: o.bomb ? '#ef476f' : o.c }); }
+          if (o.bomb){ sLives--; sScore = Math.max(0, sScore - 5); } else sScore++;
+        }
+      }
+      if (!o.dead && o.y > BH + o.r + 5 && o.vy > 0){ o.dead = true; if (!o.bomb) sLives--; }
+    }
+    orbs = orbs.filter(o => !o.dead); if (sLives <= 0) sOver = true;
+  }
+  for (const o of orbs){
+    g.save(); g.translate(o.x, o.y); g.shadowColor = o.bomb ? '#ef476f' : o.c; g.shadowBlur = 24; g.fillStyle = o.bomb ? '#2a0f18' : o.c;
+    g.beginPath(); g.arc(0, 0, o.r, 0, 6.28); g.fill(); g.shadowBlur = 0; g.lineWidth = 5 * S;
+    if (o.bomb){ g.strokeStyle = '#ef476f'; const k = o.r * .45; g.beginPath(); g.moveTo(-k, -k); g.lineTo(k, k); g.moveTo(k, -k); g.lineTo(-k, k); g.stroke(); }
+    else { g.fillStyle = '#ffffff66'; g.beginPath(); g.arc(-o.r * .3, -o.r * .3, o.r * .25, 0, 6.28); g.fill(); }
+    g.restore();
+  }
+  for (const s of sparks){ s.x += s.vx * dt; s.y += s.vy * dt; s.life -= dt * 2.2; g.globalAlpha = Math.max(s.life, 0); g.fillStyle = s.c; g.fillRect(s.x - 3, s.y - 3, 6, 6); }
+  g.globalAlpha = 1; sparks = sparks.filter(s => s.life > 0);
+  g.fillStyle = '#f1ede2'; g.font = `700 ${28 * S}px "Trebuchet MS",sans-serif`; g.textAlign = 'right'; g.textBaseline = 'top';
+  g.fillText('Score ' + sScore + '   ' + '♥'.repeat(Math.max(sLives, 0)), BW - 20 * S, 22 * S);
+  if (sOver){
+    g.textAlign = 'center'; g.textBaseline = 'middle'; g.font = `700 ${54 * S}px "Trebuchet MS",sans-serif`; g.fillText('Score ' + sScore, BW / 2, BH * .38);
+    button('again', BW / 2 - 100 * S, BH * .5, 200 * S, 56 * S, 'Play again', slashReset);
+  }
+}
+
+// ---------- Air Draw ----------
+let ink = COLORS[0], pen = [null, null];
+function draw(){
+  let overUI = false;
+  const pal = [...COLORS, '#f1ede2'];
+  pal.forEach((c, i) => { if (button('c' + i, 20 * S, (100 + i * 70) * S, 56 * S, 56 * S, ink === c ? '●' : '', () => { ink = c; }, { color: c })) overUI = true; g.fillStyle = c; g.globalAlpha = .35; rr(20 * S, (100 + i * 70) * S, 56 * S, 56 * S, 18 * S); g.fill(); g.globalAlpha = 1; });
+  if (button('clear', BW - 150 * S, 22 * S, 130 * S, 50 * S, 'Clear', () => { strokes = []; }, { size: 20 })) overUI = true;
+  cur.forEach((c, i) => {
+    if (c.on && c.p && !overUI){
+      if (!pen[i]){ pen[i] = { c: ink, pts: [] }; strokes.push(pen[i]); }
+      pen[i].pts.push({ x: c.x, y: c.y });
+    } else pen[i] = null;
+  });
+  g.lineCap = 'round'; g.lineJoin = 'round'; g.lineWidth = 8 * S;
+  for (const s of strokes){ g.strokeStyle = s.c; g.shadowColor = s.c; g.shadowBlur = 14; g.beginPath(); s.pts.forEach((p, k) => k ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.stroke(); }
+  g.shadowBlur = 0;
+}
+
+// ---------- Pong ----------
+let ball, py = 0, ay = 0, ps = 0, as_ = 0;
+function pongReset(){ ball = { x: BW / 2, y: BH / 2, vx: BW * .45, vy: BH * .25 }; py = ay = BH / 2; ps = as_ = 0; }
+function pong(dt){
+  const ph = 130 * S, pw = 16 * S, c = cur.find(c => c.on);
+  if (c) py += (c.y - py) * .5;
+  ay += Math.max(-BH * .5 * dt, Math.min(BH * .5 * dt, ball.y - ay));
+  ball.x += ball.vx * dt; ball.y += ball.vy * dt;
+  if (ball.y < 10 * S || ball.y > BH - 10 * S) ball.vy *= -1;
+  if (ball.vx < 0 && ball.x < 50 * S + pw && Math.abs(ball.y - py) < ph / 2 + 10 * S){ ball.vx = Math.abs(ball.vx) * 1.06; ball.vy += (ball.y - py) * 4; }
+  if (ball.vx > 0 && ball.x > BW - 50 * S - pw && Math.abs(ball.y - ay) < ph / 2 + 10 * S) ball.vx = -Math.abs(ball.vx);
+  if (ball.x < 0){ as_++; ball = { x: BW / 2, y: BH / 2, vx: BW * .45, vy: (Math.random() - .5) * BH * .5 }; }
+  if (ball.x > BW){ ps++; ball = { x: BW / 2, y: BH / 2, vx: -BW * .45, vy: (Math.random() - .5) * BH * .5 }; }
+  g.fillStyle = '#2ec4b6'; rr(40 * S, py - ph / 2, pw, ph, 8 * S); g.fill();
+  g.fillStyle = '#ff6b9a'; rr(BW - 40 * S - pw, ay - ph / 2, pw, ph, 8 * S); g.fill();
+  g.fillStyle = '#ffb703'; g.beginPath(); g.arc(ball.x, ball.y, 12 * S, 0, 6.28); g.fill();
+  g.fillStyle = '#f1ede2'; g.font = `700 ${40 * S}px "Trebuchet MS",sans-serif`; g.textAlign = 'center'; g.textBaseline = 'top'; g.fillText(ps + '  :  ' + as_, BW / 2, 22 * S);
+}
+
+let dtG = 0;
+function tick(t){
+  const dt = Math.min((t - last) / 1000 || 0, .05); last = t; dtG = dt;
+  BW = vr ? W / 2 | 0 : W; BH = H; S = Math.min(BW, BH) / 640;
+  if (buf.width !== BW || buf.height !== BH){ buf.width = BW; buf.height = BH; }
+  g.fillStyle = '#0c1820'; g.fillRect(0, 0, BW, BH);
+  if (useCam && cam.readyState >= 2){
+    const vw = cam.videoWidth, vh = cam.videoHeight, k = Math.max(BW / vw, BH / vh), dw = vw * k, dh = vh * k;
+    g.save(); g.globalAlpha = .5; g.translate(BW, 0); g.scale(-1, 1); g.drawImage(cam, (BW - dw) / 2, (BH - dh) / 2, dw, dh); g.restore();
+  } else { const gr = g.createRadialGradient(BW / 2, BH / 2, 0, BW / 2, BH / 2, BW / 1.5); gr.addColorStop(0, '#173240'); gr.addColorStop(1, '#0c1820'); g.fillStyle = gr; g.fillRect(0, 0, BW, BH); }
+  updateCursors(dt);
+
+  if (app === 'home') home(); else {
+    if (app === 'slash') slash(dt); else if (app === 'draw') draw(); else pong(dt);
+    button('back', 20 * S, 22 * S, 100 * S, 50 * S, '‹ Home', () => go('home'), { size: 20 });
+  }
+
+  // Hands and cursors
+  for (const c of cur){
+    if (!c.on) continue;
+    if (c.lm){
+      g.strokeStyle = '#f1ede655'; g.lineWidth = 3 * S; g.beginPath();
+      BONES.forEach(([a, b]) => { const p = cover(c.lm[a]), q = cover(c.lm[b]); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); }); g.stroke();
+    }
+    g.lineCap = 'round';
+    for (let k = 1; k < c.tr.length; k++){ g.strokeStyle = `rgba(255,183,3,${k / c.tr.length})`; g.lineWidth = (2 + 10 * k / c.tr.length) * S; g.beginPath(); g.moveTo(c.tr[k - 1].x, c.tr[k - 1].y); g.lineTo(c.tr[k].x, c.tr[k].y); g.stroke(); }
+    g.strokeStyle = '#ffb703'; g.lineWidth = 3 * S; g.fillStyle = c.p ? '#ffb703' : '#ffb70033';
+    g.beginPath(); g.arc(c.x, c.y, (c.p ? 11 : 16) * S, 0, 6.28); g.fill(); g.stroke();
+  }
+  todo.splice(0).forEach(f => f());
+
+  octx.fillStyle = '#000'; octx.fillRect(0, 0, W, H);
+  octx.drawImage(buf, 0, 0);
+  if (vr){ octx.drawImage(buf, BW, 0); octx.fillStyle = '#000'; octx.fillRect(BW - 1, 0, 2, H); }
+  requestAnimationFrame(tick);
+}
+</script>
+</body>
+</html>
